@@ -267,7 +267,14 @@ public:
 #ifdef SIREN_MODE4_STEP_MAX
         // Le surechantillonnage bas n'est retenu que la ou il ne s'entend pas : voir
         // AstableCore::setStepMax(). Le MODE 4 garde le pas qui fixe sa hauteur.
+#ifdef SIREN_MODE3_STEP_MAX
+        // Meme cause en MODE 3 quand il garde le regime rapide en venant du sifflement :
+        // 2052 Hz sans plafond, 2155 Hz avec, pour 2143 Hz en 4x.
+        core_.setStepMax(p_.mode == 3 ? (double) SIREN_MODE4_STEP_MAX
+                         : p_.mode == 2 ? (double) SIREN_MODE3_STEP_MAX : 1.0);
+#else
         core_.setStepMax(p_.mode == 3 ? (double) SIREN_MODE4_STEP_MAX : 1.0);
+#endif
 #endif
         const bool refine = (p_.slowRefine != 0);
         core_.setSlowRefine(refine);

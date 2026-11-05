@@ -545,7 +545,11 @@ private:
     // inharmonique inchange — sous le bruit de fond d'un simple changement de
     // taille de bloc. A deux, le plancher inharmonique du MODE 4 TONE 4
     // remontait de 4,6 dB : trop court.
-    static constexpr int    kLineSearchMax = 3;
+    // SIREN_LINE_SEARCH_MAX : une cible lente peut descendre a 2, valide alors a l'ecoute.
+#ifndef SIREN_LINE_SEARCH_MAX
+#define SIREN_LINE_SEARCH_MAX 3
+#endif
+    static constexpr int    kLineSearchMax = SIREN_LINE_SEARCH_MAX;
     // Pas reussis sans repousse apres un echec de Newton (voir stepImpl). 2 :
     // a 1 il reste 3 % de travail en plus, 4 n'en retire pas davantage.
     static constexpr int    kHoldAfterFail = 2;
@@ -856,6 +860,35 @@ private:
     }
     static bool solve4(const double A[N][N], const double* b, double* x)
     {
+#ifdef SIREN_SOLVE_SCHUR
+        // PAR BLOCS, SANS PIVOT. La matrice est deux blocs 2x2 (B1-C1, B2-C2) que seuls
+        // les condensateurs de couplage relient, et ces termes croises ont deux zeros
+        // chacun : elimination du premier bloc, puis complement de Schur sur le second.
+        // Memes equations, deux divisions au lieu de quatre, et plus de branche de
+        // pivot, que l'A53 paie cher en mauvaise prediction : 9 % du solveur. Seuls les
+        // arrondis changent.
+        const double a00 = A[0][0], a01 = A[0][1], a10 = A[1][0], a11 = A[1][1];
+        const double j03 = A[0][3], j12 = A[1][2], j21 = A[2][1], j30 = A[3][0];
+        const double det0 = a00 * a11 - a01 * a10;
+        if (std::fabs(det0) < 1e-300) return false;
+        const double i0  = 1.0 / det0;
+        const double x00 = -a01 * j12 * i0, x01 = a11 * j03 * i0;
+        const double x10 =  a00 * j12 * i0, x11 = -a10 * j03 * i0;
+        const double y0  = (a11 * b[0] - a01 * b[1]) * i0;
+        const double y1  = (a00 * b[1] - a10 * b[0]) * i0;
+        const double s00 = A[2][2] - j21 * x10, s01 = A[2][3] - j21 * x11;
+        const double s10 = A[3][2] - j30 * x00, s11 = A[3][3] - j30 * x01;
+        const double g0  = b[2] - j21 * y1, g1 = b[3] - j30 * y0;
+        const double det1 = s00 * s11 - s01 * s10;
+        if (std::fabs(det1) < 1e-300) return false;
+        const double i1 = 1.0 / det1;
+        x[2] = (s11 * g0 - s01 * g1) * i1;
+        x[3] = (s00 * g1 - s10 * g0) * i1;
+        x[0] = y0 - x00 * x[2] - x01 * x[3];
+        x[1] = y1 - x10 * x[2] - x11 * x[3];
+        for (int i = 0; i < N; ++i) if (!std::isfinite(x[i])) return false;
+        return true;
+#else
         double inv[N];
         double m[N][N + 1] = {
             { A[0][0], A[0][1], A[0][2], A[0][3], b[0] },
@@ -880,6 +913,7 @@ private:
 #endif
         for (int i = 0; i < N; ++i) if (!std::isfinite(x[i])) return false;
         return true;
+#endif
     }
 
     bool newton(double h, double r1, double vm1, double r2, double vm2,
