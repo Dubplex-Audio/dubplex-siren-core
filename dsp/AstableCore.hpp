@@ -593,6 +593,8 @@ private:
     // son net 63 — sans quoi le net 63 est pris comme une source raide, ce qui
     // etait la derniere approximation documentee du chemin du signal.
     mutable double i86_ = 0.0;
+    struct DioCache { double e = 1e30, I = 0.0, dI = 0.0; };
+    mutable DioCache dioCache_[2];
 
     // exp(x/Vt) prolongee LINEAIREMENT au-dela de kVmaxJ. Ecreter la tension
     // d'un simple min() rendrait le residu constant la ou la jacobienne annonce
@@ -642,10 +644,23 @@ private:
     //  - le exp final est celui de la derniere iteration quand elle a conclu :
     //    vd a bouge de moins de 1e-7 V depuis, soit 4e-6 en relatif sur ex et
     //    sl, dix mille fois sous kReltolI.
+    //
+    // SIREN_DIODE_REUSE_DV (V) : sous cet ecart de tension aux bornes, on prolonge la derniere
+    // solution par sa tangente au lieu de la recalculer. L'erreur est du second ordre, dV^2/2Vt
+    // sur la conductance, et Newton n'y juge le courant qu'a kReltolI pres.
     static void dioR(double v86, double vb, double R, double& warm,
-                     double& I, double& dIdvb)
+                     double& I, double& dIdvb, DioCache& cache)
     {
         const double e = v86 - vb;
+#ifdef SIREN_DIODE_REUSE_DV
+        if (std::fabs(e - cache.e) < SIREN_DIODE_REUSE_DV)
+        {
+            I = cache.I - cache.dI * (e - cache.e); dIdvb = cache.dI;
+            return;
+        }
+#else
+        (void) cache;
+#endif
         const double RIs = R * kIs;
         double vd;
         if (e <= 0.3)                     vd = e;
@@ -666,6 +681,7 @@ private:
         const double gd = kIs * sl / kVt;            // conductance de la diode
         I     = kIs * (ex - 1.0);
         dIdvb = -gd / (1.0 + R * gd);                // diode et R en serie
+        cache.e = e; cache.I = I; cache.dI = dIdvb;
     }
 
     // Residu (courants sortants) et jacobienne. absSum accumule la somme des
@@ -705,8 +721,8 @@ private:
             // laissait un 220k vers la masse sur chaque base des que le net 63
             // passait sous 0,7 V. Ce n'est pas ce que fait une diode.
             double I, dI, iSum = 0.0;
-            dioR(v86, b1, kRd, vd86_[0], I, dI); f0 -= I; a0 += std::fabs(I); j00 -= dI; iSum += I;
-            dioR(v86, b2, kRd, vd86_[1], I, dI); f2 -= I; a2 += std::fabs(I); j22 -= dI; iSum += I;
+            dioR(v86, b1, kRd, vd86_[0], I, dI, dioCache_[0]); f0 -= I; a0 += std::fabs(I); j00 -= dI; iSum += I;
+            dioR(v86, b2, kRd, vd86_[1], I, dI, dioCache_[1]); f2 -= I; a2 += std::fabs(I); j22 -= dI; iSum += I;
             i86_ = iSum;        // courant tire au net 86, donc au net 63 du LFO
         }
 
