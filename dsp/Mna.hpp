@@ -150,6 +150,7 @@ private:
     mutable int work_ = 0;             // assemblees depuis resetWork()
     bool   keepH_ = false;             // voir run() : reprendre au pas atteint apres une coupe
     double resumeH_ = 0.0;
+    double capG_[CMAX] = {};           // C/h du pas en cours, voir newton()
     R res_[RMAX]; C cap_[CMAX]; D dio_[DMAX]; Q bjt_[QMAX]; I isrc_[4];
 
     static void jexp(double vd, double& val, double& slope)
@@ -187,7 +188,7 @@ private:
         for (int k = 0; k < nc_; ++k)
         {
             const C& c = cap_[k];
-            const double g = c.c / h;
+            const double g = capG_[k];
             const double ic = g * ((v[c.a] - v[c.b]) - (vp_[c.a] - vp_[c.b]));
             F[c.a] += ic; F[c.b] -= ic;
             A[c.a] += std::fabs(ic); A[c.b] += std::fabs(ic);
@@ -210,9 +211,16 @@ private:
             double ebe, dbe, ebc, dbc;
             jexp(q.ty * (v[q.b] - v[q.e]), ebe, dbe);
             jexp(q.ty * (v[q.b] - v[q.c]), ebc, dbc);
-            const double gbe = q.is / q.bf * dbe / kVt, gbc = q.is / q.br * dbc / kVt;
-            const double gif = q.is * dbe / kVt,        gir = q.is * dbc / kVt;
-            const double ibe = q.is / q.bf * (ebe - 1.0), ibc = q.is / q.br * (ebc - 1.0);
+            const double isf = q.is / q.bf, isr = q.is / q.br;
+#ifdef SIREN_PIVOT_INV
+            static constexpr double kVtInv = 1.0 / kVt;
+            const double gbe = isf * dbe * kVtInv, gbc = isr * dbc * kVtInv;
+            const double gif = q.is * dbe * kVtInv, gir = q.is * dbc * kVtInv;
+#else
+            const double gbe = isf * dbe / kVt, gbc = isr * dbc / kVt;
+            const double gif = q.is * dbe / kVt, gir = q.is * dbc / kVt;
+#endif
+            const double ibe = isf * (ebe - 1.0), ibc = isr * (ebc - 1.0);
             const double it  = q.is * (ebe - ebc);
             const double Ib = ibe + ibc, Ic = it - ibc, Ie = -(ibe + it);
             F[q.b] += q.ty * Ib; F[q.c] += q.ty * Ic; F[q.e] += q.ty * Ie;
@@ -250,30 +258,55 @@ private:
             }
     }
 
-    bool solve(double A[NMAX][NMAX], const double* rhs, double* x) const
+    // Elimine SUR PLACE : A et rhs sont detruits (newton() ne les relit pas, ils sont
+    // recalcules a l'iteration suivante). Le circuit est creux, 44 coefficients non nuls
+    // sur 169 : tester le zero AVANT de diviser, puis ne parcourir que les colonnes utiles
+    // de la ligne pivot, a l'elimination comme a la remontee, ramene l'essentiel de la
+    // resolution a ce qui compte. Soustraire f * 0 ne change rien : meme resultat au bit pres.
+    bool solve(double A[NMAX][NMAX], double* rhs, double* x) const
     {
-        double M[NMAX][NMAX + 1];
-        for (int i = 0; i < n_; ++i)
-        { for (int j = 0; j < n_; ++j) M[i][j] = A[i][j]; M[i][n_] = rhs[i]; }
+#ifdef SIREN_PIVOT_INV
+        double inv[NMAX];
+#endif
+        int cols[NMAX][NMAX], nCols[NMAX];
         for (int k = 0; k < n_; ++k)
         {
             int p = k;
             for (int i = k + 1; i < n_; ++i)
-                if (std::fabs(M[i][k]) > std::fabs(M[p][k])) p = i;
-            if (std::fabs(M[p][k]) < 1e-300) return false;
-            if (p != k) for (int j = k; j <= n_; ++j) std::swap(M[k][j], M[p][j]);
+                if (std::fabs(A[i][k]) > std::fabs(A[p][k])) p = i;
+            if (std::fabs(A[p][k]) < 1e-300) return false;
+            if (p != k)
+            {
+                for (int j = k; j < n_; ++j) std::swap(A[k][j], A[p][j]);
+                std::swap(rhs[k], rhs[p]);
+            }
+            int* c = cols[k]; int nc = 0;
+            for (int j = k + 1; j < n_; ++j) if (A[k][j] != 0.0) c[nc++] = j;
+            nCols[k] = nc;
+#ifdef SIREN_PIVOT_INV
+            inv[k] = 1.0 / A[k][k];
+#endif
             for (int i = k + 1; i < n_; ++i)
             {
-                const double f = M[i][k] / M[k][k];
-                if (f == 0.0) continue;
-                for (int j = k; j <= n_; ++j) M[i][j] -= f * M[k][j];
+                if (A[i][k] == 0.0) continue;
+#ifdef SIREN_PIVOT_INV
+                const double f = A[i][k] * inv[k];
+#else
+                const double f = A[i][k] / A[k][k];
+#endif
+                for (int m = 0; m < nc; ++m) A[i][c[m]] -= f * A[k][c[m]];
+                rhs[i] -= f * rhs[k];
             }
         }
         for (int i = n_ - 1; i >= 0; --i)
         {
-            double s = M[i][n_];
-            for (int j = i + 1; j < n_; ++j) s -= M[i][j] * x[j];
-            x[i] = s / M[i][i];
+            double s = rhs[i];
+            for (int m = 0; m < nCols[i]; ++m) s -= A[i][cols[i][m]] * x[cols[i][m]];
+#ifdef SIREN_PIVOT_INV
+            x[i] = s * inv[i];
+#else
+            x[i] = s / A[i][i];
+#endif
         }
         for (int i = 0; i < n_; ++i) if (!std::isfinite(x[i])) return false;
         return true;
@@ -281,9 +314,13 @@ private:
 
     bool newton(double h)
     {
-        double v[NMAX], F[NMAX], A[NMAX], dv[NMAX], neg[NMAX];
-        double J[NMAX][NMAX];
-        double nF[NMAX], nA[NMAX], nJ[NMAX][NMAX], w[NMAX];
+        double v[NMAX], dv[NMAX], neg[NMAX], w[NMAX];
+        // Tampons echanges, pas recopies : 121 doubles a chaque point accepte.
+        double F0[NMAX], A0[NMAX], J0[NMAX][NMAX], F1[NMAX], A1[NMAX], J1[NMAX][NMAX];
+        double* F = F0; double* A = A0; double (*J)[NMAX] = J0;
+        double* nF = F1; double* nA = A1; double (*nJ)[NMAX] = J1;
+        // C/h ne depend que du pas : une fois par tentative, pas a chaque assemblee.
+        for (int k = 0; k < nc_; ++k) capG_[k] = cap_[k].c / h;
         for (int i = 0; i < n_; ++i) v[i] = v_[i];
         // Memes trois reglages que le noyau audio, valides la au hertz pres :
         // 40 iterations au plus (une tentative qui n'a pas converge en 40 ne
@@ -338,11 +375,8 @@ private:
                 if (f1 < f0)
                 {   // le point est accepte ET son residu vient d'etre evalue :
                     // on le garde pour l'iteration suivante au lieu de le refaire
-                    for (int i = 0; i < n_; ++i)
-                    {
-                        v[i] = w[i]; F[i] = nF[i]; A[i] = nA[i];
-                        for (int j = 0; j < n_; ++j) J[i][j] = nJ[i][j];
-                    }
+                    for (int i = 0; i < n_; ++i) v[i] = w[i];
+                    std::swap(F, nF); std::swap(A, nA); std::swap(J, nJ);
                     moved = true; haveF = true; break;
                 }
                 lam *= 0.5;
