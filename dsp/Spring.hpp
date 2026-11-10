@@ -36,6 +36,7 @@
 //
 // La decroissance NE SE REGLE PAS. Le potard est un dosage, et c'est tout :
 // un second reglage ferait deux potards la ou on en a demande un.
+#include "Finite.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -203,7 +204,7 @@ public:
         // tournerait jusqu'au prochain vidage (mesure : 47 000 sorties non
         // finies sur la seconde suivante). La sortie, elle, reste x + mouille :
         // c'est au limiteur, en bout de chaine, de ne rien laisser sortir.
-        const float xin = std::isfinite(x) ? x : 0.f;
+        const float xin = siren::isFinite(x) ? x : 0.f;
 
         // --- dispersion : le boing ---------------------------------------
         float v = xin;

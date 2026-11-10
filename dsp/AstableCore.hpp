@@ -34,6 +34,7 @@
 // recherche lineaire sur ||F||, convergence jugee sur le residu en ampere, et
 // capacites de jonction — sans lesquelles un multivibrateur n'a tout simplement
 // aucune vitesse de basculement.
+#include "Finite.hpp"
 #include "FastExp.hpp"
 #include <cmath>
 #include <algorithm>
@@ -212,9 +213,9 @@ public:
         // entrees ne bougent plus, et le moteur est gele a jamais, sans un
         // mot. Ici on repart de la carte eteinte et on laisse passer le pas :
         // un silence d'un echantillon, puis la vie reprend.
-        if (!(std::isfinite(v_[0]) && std::isfinite(v_[1]) && std::isfinite(v_[2]) && std::isfinite(v_[3])
-              && std::isfinite(vm1) && std::isfinite(vm2) && std::isfinite(v86) && std::isfinite(vcc)
-              && std::isfinite(r1) && std::isfinite(r2) && r1 > 0.0f && r2 > 0.0f))
+        if (!(siren::isFinite(v_[0]) && siren::isFinite(v_[1]) && siren::isFinite(v_[2]) && siren::isFinite(v_[3])
+              && siren::isFinite(vm1) && siren::isFinite(vm2) && siren::isFinite(v86) && siren::isFinite(vcc)
+              && siren::isFinite(r1) && siren::isFinite(r2) && r1 > 0.0f && r2 > 0.0f))
         {
             reset();
             advanced_ = dt; outAvg_ = 0.0f;
@@ -528,8 +529,15 @@ private:
     // toutes les 12,5 ms), le seuil ne s'ouvrait jamais aux crans qui finissent
     // entre 120 et 360 Hz (un front toutes les 1,4 a 4 ms). 
     static constexpr double kSlowAfter = 1.5e-3;    // s depuis le dernier front : regime lent
-    static constexpr double kEdgeDv = 2.0;      // V : au-dela, le pas contenait un front
-    static constexpr double kEdgeH  = 0.25e-6;  // s : precision de datation des fronts
+    // SIREN_EDGE_DV / SIREN_EDGE_H : reglables pour une cible lente, a valider a l'ecoute.
+#ifndef SIREN_EDGE_DV
+#define SIREN_EDGE_DV 2.0
+#endif
+#ifndef SIREN_EDGE_H
+#define SIREN_EDGE_H 0.25e-6
+#endif
+    static constexpr double kEdgeDv = SIREN_EDGE_DV;  // V : au-dela, le pas contenait un front
+    static constexpr double kEdgeH  = SIREN_EDGE_H;   // s : precision de datation des fronts
     // Replis de la recherche lineaire au plus. Chaque repli est une assemblee
     // complete, et un pas sans descente en brulait huit (lambda / 256) avant de
     // rendre la main au decoupage du pas de temps. Cinq (lambda / 32) suffit :
@@ -886,7 +894,7 @@ private:
         x[3] = (s00 * g1 - s10 * g0) * i1;
         x[0] = y0 - x00 * x[2] - x01 * x[3];
         x[1] = y1 - x10 * x[2] - x11 * x[3];
-        for (int i = 0; i < N; ++i) if (!std::isfinite(x[i])) return false;
+        for (int i = 0; i < N; ++i) if (!siren::isFinite(x[i])) return false;
         return true;
 #else
         double inv[N];
@@ -911,7 +919,7 @@ private:
         x[1] = (m[1][4] - m[1][2] * x[2] - m[1][3] * x[3]) / m[1][1];
         x[0] = (m[0][4] - m[0][1] * x[1] - m[0][2] * x[2] - m[0][3] * x[3]) / m[0][0];
 #endif
-        for (int i = 0; i < N; ++i) if (!std::isfinite(x[i])) return false;
+        for (int i = 0; i < N; ++i) if (!siren::isFinite(x[i])) return false;
         return true;
 #endif
     }

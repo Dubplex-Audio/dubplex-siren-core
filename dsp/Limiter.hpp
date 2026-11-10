@@ -27,6 +27,7 @@
 // les tests bornent a kCeiling + 1e-6 et non a kCeiling.
 //
 // SOUS LE PLAFOND, LE GAIN VAUT EXACTEMENT 1,0. Pas 0,999 : voir env_.
+#include "Finite.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -80,7 +81,7 @@ public:
         // Dernier rempart avant l'hote : un NaN entre ici passerait tel quel
         // (gInst = 1 sur NaN), et un Inf sortirait en NaN — `safe` vaut 0 et
         // Inf * 0 = NaN. Un bus de mixage qui recoit un NaN peut y rester.
-        if (!std::isfinite(x)) x = 0.f;
+        if (!siren::isFinite(x)) x = 0.f;
 
         // --- 1. le gain qu'il faudrait a l'instant present -----------------
         const float ax = std::fabs(x);

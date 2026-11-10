@@ -23,6 +23,7 @@
 // noir. Maintenant : le mouille s'eteint en 5 ms (le fondu qui evite le
 // clic), puis la ligne est effacee et plus rien n'y entre ; rallume, il
 // repart vide, et la premiere reprise arrive TIME plus tard.
+#include "Finite.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -137,7 +138,7 @@ public:
         // tourne. Mesure (quand la ligne tournait aussi echo coupe) : 100 %
         // de sorties non finies cinq secondes apres un seul NaN. Les filtres
         // sont renvoyes a zero pour la meme raison.
-        if (std::isfinite(v)) buf_[(size_t) w_] = std::tanh(v);
+        if (siren::isFinite(v)) buf_[(size_t) w_] = std::tanh(v);
         else { buf_[(size_t) w_] = 0.f; hpS_ = 0.f; lpS_ = 0.f; }
 
         if (++w_ == (int) buf_.size()) w_ = 0;

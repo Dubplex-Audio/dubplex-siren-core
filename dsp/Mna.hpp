@@ -23,6 +23,7 @@
 //     decoupage uniforme impose le meme pas partout, alors que la transition
 //     demande la nanoseconde quand le reste du cycle se contente de la
 //     microseconde : mesure faite, il echoue sur 19944 pas sur 20000.
+#include "Finite.hpp"
 #include "FastExp.hpp"
 #include <cmath>
 #include <algorithm>
@@ -308,7 +309,7 @@ private:
             x[i] = s / A[i][i];
 #endif
         }
-        for (int i = 0; i < n_; ++i) if (!std::isfinite(x[i])) return false;
+        for (int i = 0; i < n_; ++i) if (!siren::isFinite(x[i])) return false;
         return true;
     }
 
