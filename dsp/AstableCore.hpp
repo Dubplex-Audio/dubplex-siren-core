@@ -804,6 +804,7 @@ private:
     double gCap_[6] = {0, 0, 0, 0, 0, 0};   // C/h, ou 2C/h au trapeze, pour le pas en cours
     double stepMax_ = 1.0;                  // voir setStepMax(), 1 s = sans effet
     double gR1_ = 0.0, gR2_ = 0.0;          // conductances des deux echelles
+    double rLast1_ = -1.0, rLast2_ = -1.0;  // les resistances qui les ont donnees
     double dvPrev_[6] = {0, 0, 0, 0, 0, 0}; // tension de chaque condensateur au pas precedent
     bool   tr_ = false;              // trapeze pour ce pas (regime lent raffine)
 
@@ -935,7 +936,10 @@ private:
         gCap_[0] = m * kC / h;   gCap_[1] = m * kCb / h;
         gCap_[2] = m * kCje / h; gCap_[3] = gCap_[2];
         gCap_[4] = m * kCjc / h; gCap_[5] = gCap_[4];
-        gR1_ = 1.0 / r1; gR2_ = 1.0 / r2;
+        // Les echelles ne bougent qu'au rythme des blocs : leurs conductances se gardent tant
+        // qu'elles ne changent pas (deux divisions par tentative de moins, valeurs identiques).
+        if (r1 != rLast1_) { rLast1_ = r1; gR1_ = 1.0 / r1; }
+        if (r2 != rLast2_) { rLast2_ = r2; gR2_ = 1.0 / r2; }
         dvPrev_[0] = vPrev_[C1] - vPrev_[B2]; dvPrev_[1] = vPrev_[C2] - vPrev_[B1];
         dvPrev_[2] = vPrev_[B1];              dvPrev_[3] = vPrev_[B2];
         dvPrev_[4] = vPrev_[B1] - vPrev_[C1]; dvPrev_[5] = vPrev_[B2] - vPrev_[C2];
