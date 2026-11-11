@@ -219,7 +219,7 @@ public:
         {
             const int left = budget - (m_.work() - w0);
             if (left <= 0) break;              // budget epuise : on rend la main
-            const double h = std::min(dt - done, kHMax);
+            const double h = std::min(dt - done, hMax_);
             double adv = 0.0; m_.run(h, left, &adv); done += adv;
             if (adv < h - 1e-12) break;
         }
@@ -268,6 +268,13 @@ private:
 #define SIREN_LFO_HMAX 0.25e-3
 #endif
     static constexpr double kHMax = SIREN_LFO_HMAX;   // pas interne max du LFO
+    double hMax_ = kHMax;                             // pas de stepBudgeted, voir setRestStep()
+public:
+    // Pas long au repos (SIREN_LFO_REST_HMAX) : SPEED OFF, aucun bouton, et un LFO qui ne bouge
+    // presque plus. Le plafond kHMax n'existe que pour ne pas etouffer le basculement de
+    // l'astable du LFO ; a l'arret il ne reste que des charges lentes (secondes).
+    void setRestStep(bool rest, double h) { hMax_ = rest ? std::max(kHMax, h) : kHMax; }
+private:
     static constexpr double kRon  = SIREN_KRON;   // resistance d'un contact ferme
     static constexpr double kRoff = 1e12;
 

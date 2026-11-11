@@ -312,6 +312,18 @@ public:
                 lfo_.keepStepAcrossCuts(true);
                 lfoSlice = std::min(lfoSlice, std::max(4, kLfoWorkPerFrame * numFrames));
             }
+#ifdef SIREN_LFO_REST_HMAX
+            {
+                // Repos : SPEED OFF, aucun bouton, et le LFO a bouge de moins de
+                // SIREN_LFO_REST_DV au bloc precedent.
+                double nodes[8]; lfo_.dbgNodes(nodes);
+                double d = 0.0;
+                for (int i = 0; i < 8; ++i) { d = std::max(d, std::fabs(nodes[i] - lfoRestPrev_[i])); lfoRestPrev_[i] = nodes[i]; }
+                const bool rest = p_.speed >= 3 && !p_.sirenBtn && !p_.toneBtn && !p_.trigBtn
+                                  && d < SIREN_LFO_REST_DV;
+                lfo_.setRestStep(rest, SIREN_LFO_REST_HMAX);
+            }
+#endif
             lfo_.resetWork();
             const double got  = lfo_.stepBudgeted(want, lfoSlice);
             // Report borne a un bloc. Seuil a 1 ns : run() conclut a
@@ -978,6 +990,7 @@ private:
     float dtTick_ = 0.0f;          // per-subsample dt (= dt_/OS)
     AstableCore core_;             // l'astable audio, resolu comme un circuit
     LfoCore     lfo_;              // le LFO + le reseau du sweep, idem
+    double      lfoRestPrev_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float lfoSquare_ = 0.0f, lfoSweep_ = 0.0f;
     // Reconstruction lineaire des deux noeuds du LFO a l'interieur du bloc.
     float sqStep_ = 0.0f, swStep_ = 0.0f;
