@@ -382,6 +382,26 @@ private:
                 double slope = (hPrev_ > 0.0) ? (v_[i] - vStepPrev_[i]) / hPrev_ : 0.0;
                 start[i] = v_[i] + std::clamp(slope * h, -kDvMax, kDvMax);
             }
+#ifdef SIREN_PREDICT_CLAMP
+            // DEPART BORNE AUX JONCTIONS. Juste apres un basculement, la base qui vient de
+            // plonger descend de ~1 V en 14 ns : l'extrapolation lineaire la place a -10,8 V,
+            // au-dela du claquage (-kBVebo - ~0,65 V), et le collecteur qui sature passe sous
+            // 0 V, base-collecteur tres en direct. Newton part alors dans l'exponentielle raide
+            // et en redescend a petits pas : 13 a 17 assemblees pour un pas reussi. On borne
+            // donc le DEPART pour qu'aucune jonction n'aille plus loin que SIREN_PREDICT_CLAMP
+            // volts en direct (ou que sa valeur actuelle, si elle y est deja). La solution est
+            // la meme a la tolerance pres : seul le point de depart change. Sifflement : -13 %
+            // d'assemblees, sous le bruit de fond d'un changement d'arrondi.
+            for (int k = 0; k < 2; ++k)
+            {
+                const int bb = k ? B2 : B1, cc = k ? C2 : C1;
+                const double lim = SIREN_PREDICT_CLAMP;
+                start[bb] = std::min(start[bb], std::max(v_[bb], lim));                     // base-emetteur
+                start[bb] = std::max(start[bb], std::min(v_[bb], -kBVebo - (lim - 0.15)));  // claquage
+                const double vbcMax = std::max(v_[bb] - v_[cc], lim);                       // base-collecteur
+                if (start[bb] - start[cc] > vbcMax) start[cc] = start[bb] - vbcMax;
+            }
+#endif
             double vBefore[N]; for (int i = 0; i < N; ++i) vBefore[i] = v_[i];
             if (newton(h, r1, vm1, r2, vm2, v86, d86, vcc, start) && (++nOk_, true))
             {
