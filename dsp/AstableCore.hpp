@@ -34,8 +34,33 @@
 // recherche lineaire sur ||F||, convergence jugee sur le residu en ampere, et
 // capacites de jonction — sans lesquelles un multivibrateur n'a tout simplement
 // aucune vitesse de basculement.
+#include "FastExp.hpp"
 #include <cmath>
 #include <algorithm>
+
+// Tolerances du solveur audio. Les valeurs par defaut sont celles de la mise au
+// point sur l'unite. Une cible lente peut les relacher : sur un Cortex-A53 a 44,1 kHz,
+// 1e-2 / 1e-4 / 1e-4 V / 1 V retirent 11 a 22 % du calcul, 21 % de plus en MODE 3 grace
+// aux diodes, pour une difference jugee inaudible a l'ecoute (A/B, novembre 2026) malgre
+// 7 dB d'energie hors harmoniques en plus sur le sifflement du MODE 4, mesures au banc.
+#ifndef SIREN_RELTOL_I
+#define SIREN_RELTOL_I 1e-3
+#endif
+#ifndef SIREN_RELTOL_V
+#define SIREN_RELTOL_V 1e-6
+#endif
+#ifndef SIREN_DIODE_TOL
+#define SIREN_DIODE_TOL 1e-7
+#endif
+#ifndef SIREN_DV_MAX
+#define SIREN_DV_MAX 0.5
+#endif
+
+#if defined(_MSC_VER)
+#define SIREN_FORCE_INLINE __forceinline
+#else
+#define SIREN_FORCE_INLINE inline __attribute__((always_inline))
+#endif
 
 namespace siren {
 
@@ -231,6 +256,8 @@ private:
         // coince, puis repousser — et surtout ne pas repartir du debut.
         double t = 0.0;
         double h = dt;
+        // Pas maximal independant du surechantillonnage, voir setStepMax().
+        h = std::min(h, stepMax_);
         for (int guard = 0; guard < 200000; ++guard)
         {
             if (t >= dt * (1.0 - 1e-12)) return true;
@@ -379,7 +406,7 @@ private:
                     continue;
                 }
                 sinceEdge_ = (dvMax > kEdgeDv) ? 0.0 : sinceEdge_ + h;   // age du dernier front
-                commitCapCurrents(h);
+                commitCapCurrents();
                 for (int i = 0; i < N; ++i) vStepPrev_[i] = vBefore[i];
                 hPrev_ = h;
                 outAcc_ += 0.5 * (vBefore[C2] + v_[C2]) * h; tAcc_ += h;   // integrale du collecteur
@@ -404,8 +431,9 @@ private:
                 // TONE 4 : 49,6 -> 44,1 assemblees par echantillon (echecs 2,8 ->
                 // 1,9), -9 % de CPU ; banc A/B sous le bruit
                 // de fond d'un changement de taille de bloc sur les onze scenarios.
-                if (holdGrow_ > 0) { --holdGrow_; h = std::min((double) dt, h); }
+    if (holdGrow_ > 0) { --holdGrow_; h = std::min((double) dt, h); }
                 else h = std::min((double) dt, 1.5 * h);
+                h = std::min(h, stepMax_);
             }
             else
             {
@@ -422,6 +450,15 @@ private:
 public:
 
     void  setSlowRefine(bool on) { slowRefine_ = on; }
+    // Plafond du pas interne, en s. Sur le sifflement du MODE 4 la hauteur depend du pas :
+    // 2632 Hz en 4x, 2520 Hz en 2x a 44,1 kHz (75 cents, entendu a l'ecoute), et 2633 Hz en
+    // 2x des que le pas retrouve celui du 4x.
+    void  setStepMax(double s) { stepMax_ = s; }
+    // Tous les noeuds a moins de eps de la masse : plus rien a resoudre.
+    bool settled(double eps) const {
+        for (int i = 0; i < N; ++i) if (std::fabs(v_[i]) > eps) return false;
+        return true; }
+
     float out()  const { return (float) v_[C2]; }   // collecteur T2, avant R12 (etat)
     float outAvg() const { return outAvg_; }       // idem, moyenne sur le dernier pas (anti-repliement)
     // Temps parcouru par le dernier step() : dt si le budget a suffi, moins
@@ -445,7 +482,8 @@ private:
     static constexpr double kVt    = 0.025852;
     static constexpr double kGmin  = 1e-9;    // fuite : 1 GOhm par noeud
     static constexpr double kVmaxJ = 1.0;     // au-dela, exponentielle prolongee
-    static constexpr double kDvMax = 0.5;     // deplacement max d'une jonction
+    static constexpr double kVjOff = -80.0 * kVt; // en-deca, exp(v/Vt) ne compte plus
+    static constexpr double kDvMax = SIREN_DV_MAX;     // deplacement max d'une jonction
     // exp(kVmaxJ / kVt), calculee au chargement et non en statique locale de
     // jexp() : voir Mna.hpp, meme raison (garde d'initialisation sur le fil
     // audio).
@@ -515,9 +553,9 @@ private:
     // Plancher 1 ns : a 5 ns il reste 2 % d'assemblees de plus.
     static constexpr double kAnticipVb   = 0.62;
     static constexpr double kAnticipHMin = 1e-9;
-    static constexpr double kReltolI = 1e-3;  // tolerance SPICE sur les courants
+    static constexpr double kReltolI = SIREN_RELTOL_I;  // tolerance SPICE sur les courants
     static constexpr double kAbstol  = 1e-12;
-    static constexpr double kReltolV = 1e-6;   // tolerance relative en tension
+    static constexpr double kReltolV = SIREN_RELTOL_V;   // tolerance relative en tension
     static constexpr double kVntol   = 1e-9;   // plancher en volt
 
     // Entrailles en DOUBLE, interface en float. Le courant d'un condensateur
@@ -561,7 +599,13 @@ private:
     // encore une pente : Newton n'aurait plus de direction de descente.
     static void jexp(double vd, double& val, double& slope)
     {
-        if (vd <= kVmaxJ) { val = std::exp(vd / kVt); slope = val; }
+        // Jonction bloquee : sous -80 Vt (-2 V), exp vaut moins de 2e-35. Ajoutee a -1
+        // (ebe - 1) elle disparait dans l'arrondi, et sa pente disparait devant
+        // kGmin. Calculer ces exponentielles coutait 15 % du solveur sur l'A53,
+        // pour un resultat identique au bit pres : bloquees, elles le sont la
+        // plupart du temps (sur 6 par assemblee, le claquage ne s'amorce jamais).
+        if (vd < kVjOff)  { val = 0.0; slope = 0.0; }
+        else if (vd <= kVmaxJ) { val = jexpValue(vd / kVt); slope = val; }
         else              { val = kEmax * (1.0 + (vd - kVmaxJ) / kVt); slope = kEmax; }
     }
 
@@ -615,7 +659,7 @@ private:
             const double df = -1.0 - RIs * sl / kVt;
             const double dv = std::clamp(-f / df, -kDvMax, kDvMax);
             vd += dv;
-            if (std::fabs(dv) < 1e-7) { done = true; break; }
+            if (std::fabs(dv) < SIREN_DIODE_TOL) { done = true; break; }
         }
         warm = vd;
         if (!done) jexp(vd, ex, sl);
@@ -627,25 +671,31 @@ private:
     // Residu (courants sortants) et jacobienne. absSum accumule la somme des
     // |courants| par noeud : un residu ne se juge que relativement au courant
     // que le noeud brasse reellement.
-    void assemble(const double* v, double h, double r1, double vm1, double r2,
+    //
+    // ECRIT A PLAT, EXPRES : des variables locales, pas de tableau ni de lambda.
+    // C'est la fonction la plus appelee du moteur, et sur un coeur a execution
+    // dans l'ordre (A53) chaque chargement depuis la memoire se paie ; la forme
+    // generique y coutait 650 ns. L'ORDRE des additions est celui des composants
+    // (echelle, diodes, condensateurs 0 a 5, T1, T2) et il faut le garder : il
+    // fixe les arrondis, donc la sortie au bit pres en flags stricts.
+    void assemble(const double* v, double vm1,
                   double vm2, double v86, bool d86, double vcc,
                   double* F, double J[N][N], double* absSum) const
     {
         ++work_;
-        for (int i = 0; i < N; ++i)
-        {
-            F[i] = kGmin * v[i]; absSum[i] = std::fabs(F[i]);
-            for (int j = 0; j < N; ++j) J[i][j] = 0.0f;
-            J[i][i] = kGmin;
+        const double b1 = v[B1], c1 = v[C1], b2 = v[B2], c2 = v[C2];
+        double f0 = kGmin * b1, f1 = kGmin * c1, f2 = kGmin * b2, f3 = kGmin * c2;
+        double a0 = std::fabs(f0), a1 = std::fabs(f1), a2 = std::fabs(f2), a3 = std::fabs(f3);
+        double j00 = kGmin, j11 = kGmin, j22 = kGmin, j33 = kGmin;
+
+        {   // les echelles et R9/R13
+            const double gc = 1.0 / kRc;
+            double i0;
+            i0 = gR1_ * (b1 - vm1); f0 += i0; a0 += std::fabs(i0); j00 += gR1_;
+            i0 = gR2_ * (b2 - vm2); f2 += i0; a2 += std::fabs(i0); j22 += gR2_;
+            i0 = gc * (c1 - vcc);   f1 += i0; a1 += std::fabs(i0); j11 += gc;
+            i0 = gc * (c2 - vcc);   f3 += i0; a3 += std::fabs(i0); j33 += gc;
         }
-        auto res = [&](int a, double g, double src) {          // vers une source
-            const double i0 = g * (v[a] - src);
-            F[a] += i0; absSum[a] += std::fabs(i0); J[a][a] += g;
-        };
-        res(B1, 1.0 / r1, vm1);            // echelle -> base 1
-        res(B2, 1.0 / r2, vm2);            // echelle -> base 2
-        res(C1, 1.0 / kRc, vcc);           // R9  -> collecteur 1
-        res(C2, 1.0 / kRc, vcc);           // R13 -> collecteur 2
         if (d86)
         {   // D1 -> R10 -> base 1 et D2 -> R11 -> base 2, anodes reunies sur le
             // net 86 dont la tension vient de l'exterieur (le net 63 du LFO,
@@ -655,8 +705,8 @@ private:
             // laissait un 220k vers la masse sur chaque base des que le net 63
             // passait sous 0,7 V. Ce n'est pas ce que fait une diode.
             double I, dI, iSum = 0.0;
-            dioR(v86, v[B1], kRd, vd86_[0], I, dI); F[B1] -= I; absSum[B1] += std::fabs(I); J[B1][B1] -= dI; iSum += I;
-            dioR(v86, v[B2], kRd, vd86_[1], I, dI); F[B2] -= I; absSum[B2] += std::fabs(I); J[B2][B2] -= dI; iSum += I;
+            dioR(v86, b1, kRd, vd86_[0], I, dI); f0 -= I; a0 += std::fabs(I); j00 -= dI; iSum += I;
+            dioR(v86, b2, kRd, vd86_[1], I, dI); f2 -= I; a2 += std::fabs(I); j22 -= dI; iSum += I;
             i86_ = iSum;        // courant tire au net 86, donc au net 63 du LFO
         }
 
@@ -669,60 +719,73 @@ private:
         // regeneratif il sonne numeriquement, et Newton le paie. Il n'est donc
         // employe que la ou Euler arriere se trompe : l'approche lente du
         // seuil, dont il amortissait le mode regeneratif marginal.
-        auto cap = [&](int k, int a, int b, double C) {
-            const double ic = capCurrent(k, v, h, a, b, C);
-            const double g  = (tr_ ? 2.0 : 1.0) * C / h;
-            F[a] += ic; if (b >= 0) F[b] -= ic;
-            absSum[a] += std::fabs(ic); if (b >= 0) absSum[b] += std::fabs(ic);
-            J[a][a] += g;
-            if (b >= 0) { J[a][b] -= g; J[b][b] += g; J[b][a] -= g; }
-        };
-        cap(0, C1, B2, kC);        // couplage croise
-        cap(1, C2, B1, kCb);
-        cap(2, B1, -1, kCje);      // vers la masse
-        cap(3, B2, -1, kCje);
-        cap(4, B1, C1, kCjc);
-        cap(5, B2, C2, kCjc);
+        const double g0 = gCap_[0], g1 = gCap_[1], g2 = gCap_[2], g4 = gCap_[4];
+        const double ic0 = capI(0, c1 - b2), ic1 = capI(1, c2 - b1), ic2 = capI(2, b1),
+                     ic3 = capI(3, b2),      ic4 = capI(4, b1 - c1), ic5 = capI(5, b2 - c2);
+        const double n0 = std::fabs(ic0), n1 = std::fabs(ic1), n2 = std::fabs(ic2),
+                     n3 = std::fabs(ic3), n4 = std::fabs(ic4), n5 = std::fabs(ic5);
+        f1 += ic0; f2 -= ic0; a1 += n0; a2 += n0; j11 += g0; j22 += g0;   // couplage croise
+        f3 += ic1; f0 -= ic1; a3 += n1; a0 += n1; j33 += g1; j00 += g1;
+        f0 += ic2;            a0 += n2;           j00 += g2;              // vers la masse
+        f2 += ic3;            a2 += n3;           j22 += g2;
+        f0 += ic4; f1 -= ic4; a0 += n4; a1 += n4; j00 += g4; j11 += g4;
+        f2 += ic5; f3 -= ic5; a2 += n5; a3 += n5; j22 += g4; j33 += g4;
+        double j01 = -g4, j10 = -g4, j23 = -g4, j32 = -g4;
+        const double j12 = -g0, j21 = -g0, j30 = -g1, j03 = -g1;
 
-        bjt(v, B1, C1, F, J, absSum);
-        bjt(v, B2, C2, F, J, absSum);
         // Pas de stockage de charge (TF / TR de Gummel-Poon) : essaye pour la fin
         // de mort, sans effet sur le train de clics ni sur rien d'autre jusqu'a
         // TR = 300 ns. Retire.
+        Bjt q;
+        bjt(b1, b1 - c1, q);
+        f0 += q.Ib; f1 += q.Ic; a0 += q.absB; a1 += q.absC;
+        j00 += q.jbb; j01 -= q.jbc; j10 += q.jcb; j11 += q.jcc;
+        bjt(b2, b2 - c2, q);
+        f2 += q.Ib; f3 += q.Ic; a2 += q.absB; a3 += q.absC;
+        j22 += q.jbb; j23 -= q.jbc; j32 += q.jcb; j33 += q.jcc;
+
+        F[B1] = f0; F[C1] = f1; F[B2] = f2; F[C2] = f3;
+        absSum[B1] = a0; absSum[C1] = a1; absSum[B2] = a2; absSum[C2] = a3;
+        J[B1][B1] = j00; J[B1][C1] = j01; J[B1][B2] = 0.0; J[B1][C2] = j03;
+        J[C1][B1] = j10; J[C1][C1] = j11; J[C1][B2] = j12; J[C1][C2] = 0.0;
+        J[B2][B1] = 0.0; J[B2][C1] = j21; J[B2][B2] = j22; J[B2][C2] = j23;
+        J[C2][B1] = j30; J[C2][C1] = 0.0; J[C2][B2] = j32; J[C2][C2] = j33;
     }
 
-    // Courant du condensateur k au point v pour le pas h. Euler arriere :
-    // C/h * (dv - dv_prec). Trapeze (tr_) : 2C/h * (dv - dv_prec) - i_prec, ou
-    // i_prec est le courant COMMIS au pas precedent (iCap_).
-    double capCurrent(int k, const double* v, double h, int a, int b, double C) const
+    // Courant du condensateur k pour la tension dv a ses bornes. dvPrev_ est sa
+    // tension au pas precedent, posee une fois par tentative, comme gCap_.
+    double capI(int k, double dv) const
     {
-        const double dv  = (b >= 0) ? (v[a] - v[b]) : v[a];
-        const double dvp = (b >= 0) ? (vPrev_[a] - vPrev_[b]) : vPrev_[a];
-        return tr_ ? (2.0 * C / h) * (dv - dvp) - iCap_[k]
-                   : (C / h) * (dv - dvp);
+        return tr_ ? gCap_[k] * (dv - dvPrev_[k]) - iCap_[k]
+                   : gCap_[k] * (dv - dvPrev_[k]);
     }
+
     // Memorise les courants des condensateurs au point commis v_ (pour le trapeze).
-    void commitCapCurrents(double h)
+    void commitCapCurrents()
     {
         double ic[6];
-        ic[0] = capCurrent(0, v_, h, C1, B2, kC);
-        ic[1] = capCurrent(1, v_, h, C2, B1, kCb);
-        ic[2] = capCurrent(2, v_, h, B1, -1, kCje);
-        ic[3] = capCurrent(3, v_, h, B2, -1, kCje);
-        ic[4] = capCurrent(4, v_, h, B1, C1, kCjc);
-        ic[5] = capCurrent(5, v_, h, B2, C2, kCjc);
+        ic[0] = capI(0, v_[C1] - v_[B2]);
+        ic[1] = capI(1, v_[C2] - v_[B1]);
+        ic[2] = capI(2, v_[B1]);
+        ic[3] = capI(3, v_[B2]);
+        ic[4] = capI(4, v_[B1] - v_[C1]);
+        ic[5] = capI(5, v_[B2] - v_[C2]);
         for (int k = 0; k < 6; ++k) iCap_[k] = ic[k];
     }
     double iCap_[6] = {0, 0, 0, 0, 0, 0};
+    double gCap_[6] = {0, 0, 0, 0, 0, 0};   // C/h, ou 2C/h au trapeze, pour le pas en cours
+    double stepMax_ = 1.0;                  // voir setStepMax(), 1 s = sans effet
+    double gR1_ = 0.0, gR2_ = 0.0;          // conductances des deux echelles
+    double dvPrev_[6] = {0, 0, 0, 0, 0, 0}; // tension de chaque condensateur au pas precedent
     bool   tr_ = false;              // trapeze pour ce pas (regime lent raffine)
 
-    // NPN, emetteur a la masse : vbe = v[b], vbc = v[b] - v[c].
-    static void bjt(const double* v, int b, int c,
-                    double* F, double J[N][N], double* absSum)
+    // NPN, emetteur a la masse. Ce que le transistor ajoute a ses deux noeuds.
+    struct Bjt { double Ib, Ic, absB, absC, jbb, jbc, jcb, jcc; };
+    static void bjt(double vbe, double vbc, Bjt& q)
     {
         double ebe, dbe, ebc, dbc;
-        jexp(v[b], ebe, dbe);
-        jexp(v[b] - v[c], ebc, dbc);
+        jexp(vbe, ebe, dbe);
+        jexp(vbc, ebc, dbc);
         const double gbe = kIs / kBf * dbe / kVt, gbc = kIs / kBr * dbc / kVt;
         const double gif = kIs * dbe / kVt,       gir = kIs * dbc / kVt;
         const double ibe = kIs / kBf * (ebe - 1.0), ibc = kIs / kBr * (ebc - 1.0);
@@ -736,41 +799,69 @@ private:
         // vbe < -kBVebo (l'emetteur est a la masse). Meme exponentielle
         // prolongee que les jonctions, pour que Newton ne saute pas.
         double ebv, dbv;
-        jexp(-v[b] - kBVebo, ebv, dbv);
+        jexp(-vbe - kBVebo, ebv, dbv);
         const double ibv = kIsBv * (ebv - 1.0), gbv = kIsBv * dbv / kVt;
         const double it  = kIs * (ebe - ebc);
-        const double Ib = ibe + ibc - ibv, Ic = it - ibc;
-        F[b] += Ib; F[c] += Ic;
-        absSum[b] += std::fabs(Ib) + std::fabs(ibv); absSum[c] += std::fabs(Ic);
+        q.Ib = ibe + ibc - ibv; q.Ic = it - ibc;
+        q.absB = std::fabs(q.Ib) + std::fabs(ibv); q.absC = std::fabs(q.Ic);
         // d/dv[b] = d/dvbe + d/dvbc ; d/dv[c] = -d/dvbc ; d(-ibv)/dv[b] = +gbv
-        J[b][b] += gbe + gbc + gbv; J[b][c] -= gbc;
-        J[c][b] += gif - gir - gbc; J[c][c] += gir + gbc;
+        q.jbb = gbe + gbc + gbv; q.jbc = gbc;
+        q.jcb = gif - gir - gbc; q.jcc = gir + gbc;
     }
 
-    static bool solve4(double A[N][N], const double* rhs, double* x)
+    // Pivot de Gauss sur la matrice 4x4 du circuit. Ecrit en acces constants pour
+    // que tout tienne dans des registres : les lignes s'echangent dans des
+    // registres au lieu de passer par la memoire, ce que le coeur de l'A53 ne
+    // masque pas. Une ligne dont le coefficient est deja nul n'a rien a eliminer,
+    // et le circuit en a toujours : B1-B2 et C1-C2 ne se couplent pas.
+    SIREN_FORCE_INLINE static void pivot(double m[N][N + 1], int k)
     {
-        double M[N][N + 1];
-        for (int i = 0; i < N; ++i)
-        { for (int j = 0; j < N; ++j) M[i][j] = A[i][j]; M[i][N] = rhs[i]; }
-        for (int k = 0; k < N; ++k)
-        {
-            int p = k;
-            for (int i = k + 1; i < N; ++i)
-                if (std::fabs(M[i][k]) > std::fabs(M[p][k])) p = i;
-            if (std::fabs(M[p][k]) < 1e-300) return false;
-            if (p != k) for (int j = k; j <= N; ++j) std::swap(M[k][j], M[p][j]);
-            for (int i = k + 1; i < N; ++i)
+        for (int i = k + 1; i < N; ++i)
+            if (std::fabs(m[i][k]) > std::fabs(m[k][k]))
+                for (int j = k; j <= N; ++j) std::swap(m[k][j], m[i][j]);
+    }
+    SIREN_FORCE_INLINE static void eliminate(double m[N][N + 1], int k, double* inv)
+    {
+#ifdef SIREN_PIVOT_INV
+        inv[k] = 1.0 / m[k][k];
+#else
+        (void) inv;
+#endif
+        for (int i = k + 1; i < N; ++i)
+            if (m[i][k] != 0.0)
             {
-                const double f = M[i][k] / M[k][k];
-                for (int j = k; j <= N; ++j) M[i][j] -= f * M[k][j];
+#ifdef SIREN_PIVOT_INV
+                const double f = m[i][k] * inv[k];
+#else
+                const double f = m[i][k] / m[k][k];
+#endif
+                for (int j = k + 1; j <= N; ++j) m[i][j] -= f * m[k][j];
             }
-        }
-        for (int i = N - 1; i >= 0; --i)
-        {
-            double s = M[i][N];
-            for (int j = i + 1; j < N; ++j) s -= M[i][j] * x[j];
-            x[i] = s / M[i][i];
-        }
+    }
+    static bool solve4(const double A[N][N], const double* b, double* x)
+    {
+        double inv[N];
+        double m[N][N + 1] = {
+            { A[0][0], A[0][1], A[0][2], A[0][3], b[0] },
+            { A[1][0], A[1][1], A[1][2], A[1][3], b[1] },
+            { A[2][0], A[2][1], A[2][2], A[2][3], b[2] },
+            { A[3][0], A[3][1], A[3][2], A[3][3], b[3] } };
+        pivot(m, 0); if (std::fabs(m[0][0]) < 1e-300) return false; eliminate(m, 0, inv);
+        pivot(m, 1); if (std::fabs(m[1][1]) < 1e-300) return false; eliminate(m, 1, inv);
+        pivot(m, 2); if (std::fabs(m[2][2]) < 1e-300) return false; eliminate(m, 2, inv);
+        if (std::fabs(m[3][3]) < 1e-300) return false;
+#ifdef SIREN_PIVOT_INV
+        inv[3] = 1.0 / m[3][3];
+        x[3] = m[3][4] * inv[3];
+        x[2] = (m[2][4] - m[2][3] * x[3]) * inv[2];
+        x[1] = (m[1][4] - m[1][2] * x[2] - m[1][3] * x[3]) * inv[1];
+        x[0] = (m[0][4] - m[0][1] * x[1] - m[0][2] * x[2] - m[0][3] * x[3]) * inv[0];
+#else
+        x[3] = m[3][4] / m[3][3];
+        x[2] = (m[2][4] - m[2][3] * x[3]) / m[2][2];
+        x[1] = (m[1][4] - m[1][2] * x[2] - m[1][3] * x[3]) / m[1][1];
+        x[0] = (m[0][4] - m[0][1] * x[1] - m[0][2] * x[2] - m[0][3] * x[3]) / m[0][0];
+#endif
         for (int i = 0; i < N; ++i) if (!std::isfinite(x[i])) return false;
         return true;
     }
@@ -779,7 +870,23 @@ private:
                 double v86, bool d86, double vcc, const double* start)
     {
         double v[N]; for (int i = 0; i < N; ++i) v[i] = start[i];
-        double F[N], J[N][N], A[N], dv[N], nF[N], nJ[N][N], nA[N];
+        // Les conductances qui ne dependent que du pas et des echelles se posent
+        // une fois par tentative. Elles coutaient 14 divisions par assemblee, et
+        // la division double est ce que l'A53 fait de plus lent.
+        const double m = tr_ ? 2.0 : 1.0;
+        gCap_[0] = m * kC / h;   gCap_[1] = m * kCb / h;
+        gCap_[2] = m * kCje / h; gCap_[3] = gCap_[2];
+        gCap_[4] = m * kCjc / h; gCap_[5] = gCap_[4];
+        gR1_ = 1.0 / r1; gR2_ = 1.0 / r2;
+        dvPrev_[0] = vPrev_[C1] - vPrev_[B2]; dvPrev_[1] = vPrev_[C2] - vPrev_[B1];
+        dvPrev_[2] = vPrev_[B1];              dvPrev_[3] = vPrev_[B2];
+        dvPrev_[4] = vPrev_[B1] - vPrev_[C1]; dvPrev_[5] = vPrev_[B2] - vPrev_[C2];
+        // Tampons echanges, pas recopies : la recherche lineaire accepte un point
+        // en reprenant son residu, et ce sont 24 doubles a chaque fois.
+        double F0[N], J0[N][N], A0[N], F1[N], J1[N][N], A1[N];
+        double* F = F0; double* A = A0; double (*J)[N] = J0;
+        double* nF = F1; double* nA = A1; double (*nJ)[N] = J1;
+        double dv[N];
         double w[N];
         // Quand la recherche lineaire accepte un point, elle vient d'y evaluer
         // le residu : c'est exactement ce dont l'iteration suivante a besoin au
@@ -788,7 +895,7 @@ private:
         for (int it = 0; it < kNewtonMax; ++it)
         {
             if (!haveF)
-                assemble(v, h, r1, vm1, r2, vm2, v86, d86, vcc, F, J, A);
+                assemble(v, vm1, vm2, v86, d86, vcc, F, J, A);
             haveF = false;
             double neg[N]; for (int i = 0; i < N; ++i) neg[i] = -F[i];
             if (!solve4(J, neg, dv)) return false;
@@ -800,12 +907,16 @@ private:
             // que le circuit EST resolu ; le pas de Newton, lui, y est
             // negligeable. Omettre ce second filet bloquait le solveur pour de
             // bon, quelle que soit la finesse du pas de temps.
-            bool okI = true, okV = true;
-            for (int i = 0; i < N; ++i)
-            {
-                if (std::fabs(F[i]) > kReltolI * A[i] + kAbstol) okI = false;
-                if (std::fabs(dv[i]) > kReltolV * std::fabs(v[i]) + kVntol) okV = false;
-            }
+            const bool okV =
+                   std::fabs(dv[0]) <= kReltolV * std::fabs(v[0]) + kVntol
+                && std::fabs(dv[1]) <= kReltolV * std::fabs(v[1]) + kVntol
+                && std::fabs(dv[2]) <= kReltolV * std::fabs(v[2]) + kVntol
+                && std::fabs(dv[3]) <= kReltolV * std::fabs(v[3]) + kVntol;
+            const bool okI = !okV
+                && std::fabs(F[0]) <= kReltolI * A[0] + kAbstol
+                && std::fabs(F[1]) <= kReltolI * A[1] + kAbstol
+                && std::fabs(F[2]) <= kReltolI * A[2] + kAbstol
+                && std::fabs(F[3]) <= kReltolI * A[3] + kAbstol;
             // On ne commet QUE ce qu'on a verifie. Si c'est le critere en
             // courant qui est satisfait, le residu a ete verifie AU POINT v :
             // c'est donc v qu'il faut garder, pas v+dv — dv peut etre enorme si
@@ -821,31 +932,26 @@ private:
             // Amortissement par la physique : le prolongement lineaire empeche
             // l'exponentielle de deborder mais rend sa pente constante loin du
             // point de fonctionnement, donc le pas de Newton y est enorme.
-            double worst = 0.0;
-            worst = std::max(worst, std::fabs(dv[B1]));
-            worst = std::max(worst, std::fabs(dv[B1] - dv[C1]));
-            worst = std::max(worst, std::fabs(dv[B2]));
-            worst = std::max(worst, std::fabs(dv[B2] - dv[C2]));
+            const double worst = std::max(std::max(std::fabs(dv[B1]), std::fabs(dv[B1] - dv[C1])),
+                                          std::max(std::fabs(dv[B2]), std::fabs(dv[B2] - dv[C2])));
             double lam = (worst <= kDvMax) ? 1.0 : kDvMax / worst;
 
             // Recherche lineaire : on n'accepte le pas que s'il fait baisser
             // ||F||. Sans ce garde-fou Newton entre en cycle limite pile au
             // basculement, ou la boucle de reaction est regenerative.
-            double f0 = 0.0; for (int i = 0; i < N; ++i) f0 += F[i] * F[i];
+            const double f0 = F[0] * F[0] + F[1] * F[1] + F[2] * F[2] + F[3] * F[3];
             bool moved = false;
             for (int b = 0; b < kLineSearchMax; ++b)
             {
-                for (int i = 0; i < N; ++i) w[i] = v[i] + lam * dv[i];
-                assemble(w, h, r1, vm1, r2, vm2, v86, d86, vcc, nF, nJ, nA);
-                double f1 = 0.0; for (int i = 0; i < N; ++i) f1 += nF[i] * nF[i];
+                w[0] = v[0] + lam * dv[0]; w[1] = v[1] + lam * dv[1];
+                w[2] = v[2] + lam * dv[2]; w[3] = v[3] + lam * dv[3];
+                assemble(w, vm1, vm2, v86, d86, vcc, nF, nJ, nA);
+                const double f1 = nF[0] * nF[0] + nF[1] * nF[1] + nF[2] * nF[2] + nF[3] * nF[3];
                 if (f1 < f0)
                 {   // on reprend le residu deja calcule ici : l'iteration
                     // suivante en a besoin au meme point
-                    for (int i = 0; i < N; ++i)
-                    {
-                        v[i] = w[i]; F[i] = nF[i]; A[i] = nA[i];
-                        for (int j = 0; j < N; ++j) J[i][j] = nJ[i][j];
-                    }
+                    for (int i = 0; i < N; ++i) v[i] = w[i];
+                    std::swap(F, nF); std::swap(A, nA); std::swap(J, nJ);
                     moved = true; haveF = true; break;
                 }
                 lam *= 0.5;

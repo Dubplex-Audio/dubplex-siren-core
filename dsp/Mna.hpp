@@ -23,6 +23,7 @@
 //     decoupage uniforme impose le meme pas partout, alors que la transition
 //     demande la nanoseconde quand le reste du cycle se contente de la
 //     microseconde : mesure faite, il echoue sur 19944 pas sur 20000.
+#include "FastExp.hpp"
 #include <cmath>
 #include <algorithm>
 
@@ -75,6 +76,7 @@ public:
 
     // Avance de dt en resserrant le pas la ou Newton coince.
     int  work() const { return work_; }
+    void keepStepAcrossCuts(bool on) { keepH_ = on; }
     void resetWork()  { work_ = 0; }
 
 
@@ -91,12 +93,17 @@ public:
     bool run(double dt, int budget, double* advanced, double hmin = 1e-14)
     {
         const int w0 = work_;
-        double t = 0.0, h = dt;
+        // Coupe au dernier appel, on reprend au pas qu'il avait atteint. Repartir
+        // du pas plein, c'est redescendre par moities jusqu'a l'echelle du front a
+        // chaque appel : avec un budget serre, tout y passerait et le circuit
+        // n'avancerait plus.
+        double t = 0.0, h = (resumeH_ > 0.0) ? std::min(dt, resumeH_) : dt;
+        resumeH_ = 0.0;
         bool ok = false;
         for (int guard = 0; guard < 400000; ++guard)
         {
             if (t >= dt * (1.0 - 1e-12)) { ok = true; break; }
-            if (work_ - w0 >= budget) break;               // coupe : etat commis
+            if (work_ - w0 >= budget) { if (keepH_) resumeH_ = h; break; }   // coupe : etat commis
             h = std::min(h, dt - t);
             for (int i = 0; i < n_; ++i) vp_[i] = v_[i];
             if (newton(h)) { t += h; h = std::min(dt, 1.5 * h); }
@@ -116,6 +123,7 @@ private:
     static constexpr double kVt     = 0.025852;
     static constexpr double kGmin   = 1e-9;
     static constexpr double kVmaxJ  = 1.0;
+    static constexpr double kVjOff = -80.0 * kVt; // en-deca, exp(v/Vt) ne compte plus
     static constexpr double kDvMax  = 0.5;
     static constexpr double kReltolI = 1e-3;
     static constexpr double kAbstol  = 1e-12;
@@ -140,11 +148,15 @@ private:
     double fx_[NMAX] = {0.0};
     double v_[NMAX] = {0.0}, vp_[NMAX] = {0.0};
     mutable int work_ = 0;             // assemblees depuis resetWork()
+    bool   keepH_ = false;             // voir run() : reprendre au pas atteint apres une coupe
+    double resumeH_ = 0.0;
     R res_[RMAX]; C cap_[CMAX]; D dio_[DMAX]; Q bjt_[QMAX]; I isrc_[4];
 
     static void jexp(double vd, double& val, double& slope)
     {
-        if (vd <= kVmaxJ) { val = std::exp(vd / kVt); slope = val; }
+        // Jonction bloquee : voir AstableCore::jexp, meme coupure, meme raison.
+        if (vd < kVjOff)  { val = 0.0; slope = 0.0; }
+        else if (vd <= kVmaxJ) { val = jexpValue(vd / kVt); slope = val; }
         else              { val = kEmax * (1.0 + (vd - kVmaxJ) / kVt); slope = kEmax; }
     }
 
